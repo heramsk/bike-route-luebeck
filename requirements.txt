@@ -1,0 +1,8 @@
+Flask>=3,<4
+Pillow
+huggingface_hub
+numpy
+torch
+torchvision
+pandas
+scikit-learn
