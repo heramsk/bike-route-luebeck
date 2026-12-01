@@ -16,17 +16,30 @@ def go(page): st.session_state.page=page
 def swap():
     st.session_state.origin,st.session_state.destination=st.session_state.destination,st.session_state.origin
 
+def get_json(url, params, service):
+    try:
+        r = requests.get(url, params=params, headers={'User-Agent':'BikeRouteLuebeckEducationalPrototype/1.1','Accept':'application/json'}, timeout=35)
+        r.raise_for_status()
+    except requests.RequestException as e:
+        raise ValueError(f'{service}: Netzwerkfehler ({e})') from e
+    try:
+        return r.json()
+    except ValueError as e:
+        raise ValueError(f'{service}: keine JSON-Antwort (HTTP {r.status_code}). Bitte später erneut versuchen.') from e
+
 @st.cache_data(ttl=86400,show_spinner=False)
 def locate(q):
-    r=requests.get('https://nominatim.openstreetmap.org/search',params={'q':q+', Lübeck, Deutschland','format':'jsonv2','limit':1},headers={'User-Agent':'BikeRouteLuebeckEducationalPrototype/1.0'},timeout=20);r.raise_for_status()
-    data=r.json()
+    q=q.strip()
+    if not q: raise ValueError('Bitte Start und Ziel eingeben.')
+    query=q if 'lübeck' in q.lower() else q+', Lübeck, Deutschland'
+    data=get_json('https://nominatim.openstreetmap.org/search',{'q':query,'format':'jsonv2','limit':1},'Adresssuche')
     if not data: raise ValueError('Ort nicht gefunden: '+q)
     return [float(data[0]['lon']),float(data[0]['lat'])]
 
 @st.cache_data(ttl=3600,show_spinner=False)
 def route(profile,a,b):
-    r=requests.get('https://brouter.de/brouter',params={'profile':profile,'lnglats':'|'.join(','.join(map(str,p)) for p in (a,b)),'alternativeidx':0,'format':'geojson'},timeout=45);r.raise_for_status()
-    f=r.json()['features'][0]; p=f['properties']
+    data=get_json('https://brouter.de/brouter',{'profile':profile,'lonlats':'|'.join(','.join(map(str,p)) for p in (a,b)),'alternativeidx':0,'format':'geojson'},'BRouter '+profile)
+    f=data['features'][0]; p=f['properties']
     return dict(coords=[[c[1],c[0]] for c in f['geometry']['coordinates']],km=float(p['track-length'])/1000,minutes=float(p['total-time'])/60)
 
 @st.cache_resource(show_spinner=False)
@@ -50,10 +63,18 @@ if page=='Start':
         try:
             with st.spinner('Route wird berechnet …'):
                 a=locate(st.session_state.origin);time.sleep(1.1);b=locate(st.session_state.destination)
-                st.session_state.routes=[route(p,a,b) for p in ['trekking','fastbike']];st.session_state.ends=[a,b];st.session_state.selected=int(st.session_state.preference=='Schnell');go('Karte');st.rerun()
+                results=[]; labels=[]; errors=[]
+                for profile,label in [('trekking','🚲 Fahrradfreundliche Route'),('fastbike','⚡ Zügige Fahrradroute')]:
+                    try:
+                        results.append(route(profile,a,b)); labels.append(label)
+                    except Exception as exc: errors.append(str(exc))
+                if not results: raise ValueError(' | '.join(errors))
+                st.session_state.routes=results; st.session_state.route_labels=labels; st.session_state.route_errors=errors
+                st.session_state.ends=[a,b];st.session_state.selected=int(len(results)==2 and st.session_state.preference=='Schnell');go('Karte');st.rerun()
         except Exception as e: st.error(f'Routenplanung fehlgeschlagen: {e}')
 elif page=='Karte':
     st.title('Route')
+    for error in st.session_state.get('route_errors',[]): st.warning(error)
     m=folium.Map(location=[53.867,10.687],zoom_start=13)
     routes=st.session_state.routes
     if routes:
@@ -61,7 +82,7 @@ elif page=='Karte':
         for p,label in zip(st.session_state.ends,['Start','Ziel']): folium.Marker(p[::-1],tooltip=label).add_to(m)
     st_folium(m,height=340,use_container_width=True,returned_objects=[],key='map'+str(st.session_state.selected))
     if routes:
-        for i,(r,label) in enumerate(zip(routes,['🚲 Fahrradfreundliche Route','⚡ Zügige Fahrradroute'])):
+        for i,(r,label) in enumerate(zip(routes,st.session_state.get('route_labels',['🚲 Fahrradfreundliche Route','⚡ Zügige Fahrradroute']))):
             with st.container(border=True):
                 st.button(label,key=f'route{i}',type='primary' if i==st.session_state.selected else 'secondary',on_click=lambda j=i:st.session_state.update(selected=j));st.write(f"◷ {r['minutes']:.0f} min  ·  {r['km']:.1f} km");st.caption('Radweganteil nicht verfügbar')
         a,b=st.session_state.ends
