@@ -53,10 +53,48 @@ def locate(q):
     raise ValueError('Adresssuche für '+q+': '+' | '.join(errors))
 
 @st.cache_data(ttl=3600,show_spinner=False)
-def route(profile,a,b):
-    data=get_json('https://brouter.de/brouter',{'profile':profile,'lonlats':'|'.join(','.join(map(str,p)) for p in (a,b)),'alternativeidx':0,'format':'geojson'},'BRouter '+profile)
+def route(profile,a,b,idx=0):
+    data=get_json('https://brouter.de/brouter',{'profile':profile,'lonlats':'|'.join(','.join(map(str,p)) for p in (a,b)),'alternativeidx':idx,'format':'geojson'},'BRouter '+profile)
     f=data['features'][0]; p=f['properties']
     return dict(coords=[[c[1],c[0]] for c in f['geometry']['coordinates']],km=float(p['track-length'])/1000,minutes=float(p['total-time'])/60)
+
+
+# Vergleich anhand gleichmaessig verteilter Punkte in einem lokalen Meternetz.
+def route_cells(coords):
+    import math
+    cells=set()
+    for a,b in zip(coords,coords[1:]):
+        x,y=a[1]*66000,a[0]*111000
+        dx,dy=(b[1]-a[1])*66000,(b[0]-a[0])*111000
+        n=max(1,math.ceil(math.hypot(dx,dy)/8))
+        for i in range(n+1):
+            cells.add((round((x+dx*i/n)/15),round((y+dy*i/n)/15)))
+    return cells
+
+def overlap(a,b):
+    x,y=route_cells(a['coords']),route_cells(b['coords'])
+    def covered(u,v):
+        return sum(any((i+di,j+dj) in v for di in (-1,0,1) for dj in (-1,0,1)) for i,j in u)/max(1,len(u))
+    return max(covered(x,y),covered(y,x))
+
+def compare_routes(a,b):
+    candidates=[]; errors=[]
+    for profile in ('trekking','fastbike'):
+        for idx in (0,1,2):
+            try:
+                r=route(profile,a,b,idx)
+                r.update(profile=profile,alternative=idx)
+                candidates.append(r)
+            except Exception as exc:
+                if idx==0: errors.append(str(exc))
+    if not candidates: raise ValueError(' | '.join(errors))
+    fast=min(candidates,key=lambda r:r['minutes'])
+    # Keine extremen Umwege erzwingen; trekking ist nur eine Profil-Praeferenz.
+    options=[r for r in candidates if r['profile']=='trekking' and r['minutes']<=fast['minutes']*1.5+3 and overlap(r,fast)<0.85]
+    if options:
+        friendly=min(options,key=lambda r:r['alternative'])
+        return [friendly,fast],['🚲 Fahrradfreundliches Profil','⚡ Schnellste gefundene Route'],errors
+    return [fast],['⚡ Schnellste gefundene Route'],errors
 
 @st.cache_resource(show_spinner=False)
 def model():
@@ -80,12 +118,7 @@ if page=='Start':
         try:
             with st.spinner('Route wird berechnet …'):
                 a=locate(st.session_state.origin);time.sleep(1.1);b=locate(st.session_state.destination)
-                results=[]; labels=[]; errors=[]
-                for profile,label in [('trekking','🚲 Fahrradfreundliche Route'),('fastbike','⚡ Zügige Fahrradroute')]:
-                    try:
-                        results.append(route(profile,a,b)); labels.append(label)
-                    except Exception as exc: errors.append(str(exc))
-                if not results: raise ValueError(' | '.join(errors))
+                results,labels,errors=compare_routes(a,b)
                 st.session_state.routes=results; st.session_state.route_labels=labels; st.session_state.route_errors=errors
                 st.session_state.ends=[a,b];st.session_state.selected=int(len(results)==2 and st.session_state.preference=='Schnell');go('Karte');st.rerun()
         except Exception as e: st.error(f'Routenplanung fehlgeschlagen: {e}')
@@ -98,13 +131,19 @@ elif page=='Karte':
     m=folium.Map(location=[53.867,10.687],zoom_start=13)
     routes=st.session_state.routes
     if routes:
-        r=routes[st.session_state.selected];folium.PolyLine(r['coords'],color='#37866b',weight=6).add_to(m);m.fit_bounds(r['coords'])
+        selected=st.session_state.selected
+        for i in sorted(range(len(routes)),key=lambda i:i==selected):
+            r=routes[i]; color='#37866b' if r.get('profile')=='trekking' and len(routes)>1 and i==0 else '#367acb'
+            folium.PolyLine(r['coords'],color=color,weight=7 if i==selected else 5,opacity=0.95 if i==selected else 0.65,tooltip=st.session_state.route_labels[i]).add_to(m)
+        m.fit_bounds([p for r in routes for p in r['coords']])
         for p,label in zip(st.session_state.ends,['Start','Ziel']): folium.Marker(p[::-1],tooltip=label).add_to(m)
     st_folium(m,height=420,use_container_width=True,returned_objects=[],key='map'+str(st.session_state.selected))
     if routes:
+        if len(routes)==1: st.info('Keine ausreichend unterschiedliche, sinnvolle Trekking-Alternative gefunden.')
+        else: st.caption(f'🟢 Trekking-Profil · 🔵 Schnellste Route · ca. {overlap(*routes)*100:.0f} % Überlappung (geometrische Schätzung)')
         for i,(r,label) in enumerate(zip(routes,st.session_state.get('route_labels',['🚲 Fahrradfreundliche Route','⚡ Zügige Fahrradroute']))):
             with st.container(border=True):
-                st.button(label,key=f'route{i}',type='primary' if i==st.session_state.selected else 'secondary',on_click=lambda j=i:st.session_state.update(selected=j));c1,c2=st.columns(2); c1.metric('Fahrzeit',f"{r['minutes']:.0f} min"); c2.metric('Entfernung',f"{r['km']:.1f} km");st.caption('Radweganteil nicht verfügbar')
+                st.button(label,key=f'route{i}',type='primary' if i==st.session_state.selected else 'secondary',on_click=lambda j=i:st.session_state.update(selected=j));c1,c2=st.columns(2); c1.metric('Fahrzeit',f"{r['minutes']:.0f} min"); c2.metric('Entfernung',f"{r['km']:.1f} km");st.caption('Profilbasierte Auswahl; Radweganteil und Belagsqualität nicht verifiziert.')
         a,b=st.session_state.ends
         st.link_button('➤ Navigation starten',f'https://www.google.com/maps/dir/?api=1&origin={a[1]},{a[0]}&destination={b[1]},{b[0]}&travelmode=bicycling');st.caption('Externe Navigation kann eine andere Route berechnen.')
     else: st.info('Wähle zuerst Start und Ziel.')
