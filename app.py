@@ -10,9 +10,9 @@ from pathlib import Path
 MODEL_ID = 'surfaceai-v1'
 MODEL_NAME = 'SurfaceAI'
 
-def get_json(url, params, service):
+def get_json(url, params, service, timeout=(4,12)):
     try:
-        r = requests.get(url, params=params, headers={'User-Agent':'BikeRouteLuebeckEducationalPrototype/1.1','Accept':'application/json'}, timeout=35)
+        r = requests.get(url, params=params, headers={'User-Agent':'BikeRouteLuebeckEducationalPrototype/1.1','Accept':'application/json'}, timeout=timeout)
         r.raise_for_status()
     except requests.RequestException as e:
         raise ValueError(f'{service}: Netzwerkfehler ({e})') from e
@@ -49,6 +49,8 @@ def locate(q):
 import math
 import json
 import hashlib
+import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
 
@@ -160,13 +162,12 @@ def route_section_kinds(messages,meters):
     if not total or not .8<=total/meters<=1.2:return []
     return [(v/total,k) for v,k in items]
 
-@st.cache_data(ttl=3600,show_spinner=False)
-def route(profile,a,b,idx=0,nogos=()):
+def _request_route(profile,a,b,idx=0,nogos=()):
     params={"profile":profile,"lonlats":"|".join(",".join(map(str,p)) for p in (a,b)),
-                  "alternativeidx":idx,"format":"geojson"}
+                  "alternativeidx":idx,"format":"geojson","timode":1}
     if nogos:
         params["nogos"]="|".join(f"{lon:.6f},{lat:.6f},{radius}" for lat,lon,radius in nogos)
-    data=get_json("https://brouter.de/brouter",params,"BRouter "+profile)
+    data=get_json("https://brouter.de/brouter",params,"BRouter "+profile,timeout=(4,12))
     f=next((x for x in data.get("features",[]) if x.get("geometry",{}).get("type")=="LineString"),None)
     if f is None: raise ValueError("Keine Fahrradroute gefunden.")
     p=f["properties"]
@@ -178,24 +179,35 @@ def route(profile,a,b,idx=0,nogos=()):
         raise ValueError("Keine gültige Entfernung/Fahrzeit.")
     return dict(coords=coords,km=meters/1000,minutes=seconds/60,profile=profile,alternative=idx,
                 osm=osm_summary(p.get("messages"),meters),section_kinds=route_section_kinds(p.get("messages"),meters),
-                generated_by_ai=bool(nogos))
+                generated_by_ai=bool(nogos),voicehints=p.get("voicehints",[]))
 
+@st.cache_data(ttl=3600,show_spinner=False)
+def route(profile,a,b,idx=0,nogos=()):
+    return _request_route(profile,a,b,idx,nogos)
+
+@st.cache_data(ttl=900,show_spinner=False)
 def fetch_candidates(a,b):
-    routes=[]; errors=[]
-    # Erst beide Hauptprofile, dann Alternativen. Bis zu sechs echte Strecken.
-    for idx in (0,1,2):
-        for profile in ("trekking","fastbike"):
-            try:
-                r=route(profile,a,b,idx)
-                if not any(r["coords"]==old["coords"] for old in routes):
-                    routes.append(r)
-                else:
-                    # Identische Strecke nicht doppelt anzeigen; bessere Zeitangabe behalten.
-                    j=next(i for i,old in enumerate(routes) if r["coords"]==old["coords"])
-                    if r["minutes"]<routes[j]["minutes"]: routes[j]=r
-            except Exception:
-                if idx==0: errors.append(f"{profile}: Hauptabfrage nicht verfügbar.")
-    if not routes: raise ValueError("BRouter hat keine nutzbare Strecke geliefert. Bitte Start/Ziel prüfen oder später erneut versuchen.")
+    routes=[];errors=[]
+    # Two concurrent requests at most, four requests normally; short read timeouts.
+    # No extra calls for identical tracks unless the primary alternatives are missing.
+    def attempt(task):
+        profile,idx=task
+        try:return task,_request_route(profile,a,b,idx),None
+        except Exception as exc:
+            logging.warning("BRouter %s alternative %s: %s",profile,idx,type(exc).__name__)
+            return task,None,type(exc).__name__
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for idx in (0,1):
+            if idx==1 and len(routes)>=2 and overlap(routes[0],routes[1])<.75:
+                break
+            for (profile,alt),r,err in pool.map(attempt,[(p,idx) for p in ("trekking","fastbike")]):
+                if r is None:
+                    if alt==0:errors.append(f"{profile}: eine Routingabfrage war nicht verfügbar.")
+                    continue
+                same=next((i for i,old in enumerate(routes) if r["coords"]==old["coords"]),None)
+                if same is None:routes.append(r)
+                elif r["minutes"]<routes[same]["minutes"]:routes[same]=r
+    if not routes:raise ValueError("Keine Fahrradroute verfügbar. Bitte Start/Ziel prüfen oder später erneut versuchen.")
     return routes,errors
 
 def ai_summary(r, records):
@@ -375,7 +387,7 @@ AUTO_MAX_PHOTOS = 28
 AUTO_MAX_AGE_YEARS = 8
 AUTO_BLOCK_METERS = 100
 AUTO_MAX_BYTES = 8 * 1024 * 1024
-AUTO_TIMEOUT = 10
+AUTO_TIMEOUT = 6
 
 class ImageryError(Exception):
     pass
@@ -414,7 +426,8 @@ def imagery_get_json(url, params, headers=None, keyless=True):
         raise
     except Exception as e:
         # Keine URLs/Tokens oder ungefilterten Servermeldungen in Benutzerfehlern.
-        raise ImageryError("Bildanbieter antwortet nicht mit verwendbaren Daten.") from e
+        logging.warning("Bildanbieter: %s",type(e).__name__)
+        raise ImageryError("Bildanbieter antwortet nicht mit verwendbaren Daten ("+type(e).__name__+").") from e
 
 def kv_rows(data):
     if not isinstance(data,dict):
@@ -494,8 +507,8 @@ def photo_meta(row,provider,now=None):
         gps=scalar(row.get("gpsAccuracy"))
         capture=parse_capture(row.get("shotDate"))
         # CDN-URLs sind die aktuelle, veröffentlichte Bildquelle. Keine Originaldateien.
-        url=row.get("imageLthUrl") or row.get("imageProcUrl") or row.get("imageThUrl")
-        fallback=row.get("imageProcUrl")
+        url=row.get("imageLthUrl") or row.get("imageProcUrl") or row.get("fileurlLTh") or row.get("fileurlProc")
+        fallback=row.get("imageProcUrl") or row.get("fileurlProc")
         seq=str(row.get("sequenceId",""))
         idx=scalar(row.get("sequenceIndex"))
         creator=row.get("user") or {}
@@ -687,13 +700,18 @@ def accepted_model_matches(pred,matches):
         result[rid]=m
     return result
 
-def analyze_automatic(candidates,a=None,b=None,progress=None):
+def analyze_automatic(candidates,a=None,b=None,progress=None,deep=False):
     fastest=min(candidates,key=lambda r:r["minutes"])
     allowed=[r for r in candidates if r["minutes"]<=fastest["minutes"]*1.5+3]
     geoms=[route_geometry(r) for r in allowed]
-    centers=search_centers(allowed)
+    centers=search_centers(allowed,AUTO_MAX_SEARCH if deep else 8)
+    seq_limit=AUTO_MAX_SEQUENCE if deep else 4
+    photo_limit=AUTO_MAX_PHOTOS if deep else 12
+    search_budget=65 if deep else 23
+    sequence_budget=75 if deep else 32
+    model_budget=160 if deep else 70
     report={"searches":0,"metadata":0,"matched":0,"classified":0,"rejected":0,"errors":[],
-            "old_or_unsuitable":0,"photo_errors":0,"providers":[],"token_configured":False,"ki_detour":False,"avoided_points":0}
+            "old_or_unsuitable":0,"photo_errors":0,"providers":[],"token_configured":False,"ki_detour":False,"avoided_points":0,"mode":"gründlich" if deep else "schnell","eligible":0,"seconds":0,"failure_stage":""}
     raw={};matched={};sequences={}
     start=time.monotonic()
     def say(p,msg):
@@ -705,7 +723,7 @@ def analyze_automatic(candidates,a=None,b=None,progress=None):
             if m is None: report["old_or_unsuitable"]+=1;continue
             key=(provider,m["id"])
             if key in raw:continue
-            raw[key]=m
+            raw[key]=m;report["eligible"]+=1
             matches=match_street_photo(m,geoms)
             if matches:
                 m["matches"]=matches;matched[key]=m
@@ -719,7 +737,8 @@ def analyze_automatic(candidates,a=None,b=None,progress=None):
     consecutive=0
     for i,(lat,lon) in enumerate(centers):
         say(.05+.30*i/max(1,len(centers)),f"Straßenbilder suchen · {i+1}/{len(centers)}")
-        if time.monotonic()-start>65:break
+        if time.monotonic()-start>search_budget:
+            report["errors"].append("Zeitbudget für die Bildsuche erreicht.");break
         try:
             rows=kv_nearby(lat,lon);report["searches"]+=1
             if "KartaView" not in report["providers"]: report["providers"].append("KartaView")
@@ -730,9 +749,9 @@ def analyze_automatic(candidates,a=None,b=None,progress=None):
             consecutive+=1
             if consecutive>=2:
                 report["errors"].append("KartaView derzeit nicht erreichbar: "+str(e));break
-    for i,((seq,page),_) in enumerate(sorted(sequences.items(),key=lambda x:x[1])[:AUTO_MAX_SEQUENCE]):
-        if time.monotonic()-start>75:break
-        say(.35+.10*i/max(1,min(len(sequences),AUTO_MAX_SEQUENCE)),"Passende Bildserien prüfen …")
+    for i,((seq,page),_) in enumerate(sorted(sequences.items(),key=lambda x:x[1])[:seq_limit]):
+        if time.monotonic()-start>sequence_budget:break
+        say(.35+.10*i/max(1,min(len(sequences),seq_limit)),"Passende Bildserien prüfen …")
         try:
             rows=kv_sequence(seq,page);accept_rows(rows,"KartaView")
         except ImageryLimit as e:report["errors"].append(str(e));break
@@ -743,8 +762,8 @@ def analyze_automatic(candidates,a=None,b=None,progress=None):
         # Ergänzt KartaView nur, wenn der Projektbetreiber bereits berechtigten Bildzugriff hat.
         # Nicht mehr als 8 kleine Abfragen pro Suche, keine Vollstadt-Extraktion.
         consecutive=0
-        for i,(lat,lon) in enumerate(centers[:8]):
-            if time.monotonic()-start>90:break
+        for i,(lat,lon) in enumerate(centers[:(8 if deep else 3)]):
+            if time.monotonic()-start>sequence_budget+(15 if deep else 6):break
             say(.45+.08*i/max(1,min(len(centers),8)),"Weitere offene Straßenbilder bei Mapillary prüfen …")
             try:
                 rows=mly_nearby(lat,lon,token);consecutive=0
@@ -763,7 +782,7 @@ def analyze_automatic(candidates,a=None,b=None,progress=None):
         for i,m in enumerate(selected):
             key=(m["source"],m["id"])
             if key in attempted:continue
-            if time.monotonic()-start>160:
+            if time.monotonic()-start>model_budget:
                 report["errors"].append("Zeitbudget erreicht; vorhandene KI-Bewertungen werden verwendet.");break
             say(low+(high-low)*i/max(1,len(selected)),f"{MODEL_NAME}: Bild {i+1}/{len(selected)} analysieren …")
             attempted.add(key)
@@ -784,8 +803,10 @@ def analyze_automatic(candidates,a=None,b=None,progress=None):
                 report["photo_errors"]+=1;consecutive_errors+=1
                 if consecutive_errors>=3:
                     report["errors"].append("Mehrere Straßenbilder nicht abrufbar; übrige Auswertung beendet.");break
-            except Exception:
-                report["errors"].append(f"{MODEL_NAME} konnte ein Straßenbild nicht auswerten. KI-Scanner/Server-Logs prüfen.")
+            except Exception as exc:
+                logging.exception("KI-Bildauswertung fehlgeschlagen")
+                report["model_error"]=type(exc).__name__
+                report["errors"].append(f"{MODEL_NAME}: Modellfehler ({type(exc).__name__}). Details in den Streamlit-Logs.")
                 return False
         return True
 
@@ -802,13 +823,13 @@ def analyze_automatic(candidates,a=None,b=None,progress=None):
                                 confidence=pred.get("confidence"),road=pred.get("road"),material=pred.get("material")))
         return results
 
-    selected=choose_photo_order(matched.values(),geoms,AUTO_MAX_PHOTOS)
+    selected=choose_photo_order(matched.values(),geoms,photo_limit)
     model_ok=classify(selected,.54,.87)
     records=records_now()
     # The AI can also GENERATE a new route: re-query BRouter avoiding up to 3
     # actually photographed rough locations, then independently compare that route.
     # No bad locations are invented; do not force detours or block endpoints.
-    if model_ok and records and a is not None and b is not None and time.monotonic()-start<135:
+    if model_ok and records and a is not None and b is not None and time.monotonic()-start<model_budget-12:
         bad=[]
         fastest_id=route_key(fastest)
         bad_rows=sorted([row for row in records if row["score"]<=.25],
@@ -835,13 +856,13 @@ def analyze_automatic(candidates,a=None,b=None,progress=None):
                             m["matches"]=match_street_photo(m,geoms)
                             if m["matches"]:matched[key]=m
                         # A few new queries only along genuinely new parts, still bounded.
-                        new_centers=[p for p in search_centers([extra],6) if all(distance(p,c)>AUTO_RADIUS*.65 for c in centers)][:3]
+                        new_centers=[p for p in search_centers([extra],6) if all(distance(p,c)>AUTO_RADIUS*.65 for c in centers)][: (3 if deep else 1)]
                         for lat,lon in new_centers:
-                            if time.monotonic()-start>145:break
+                            if time.monotonic()-start>model_budget-7:break
                             try:
                                 rows=kv_nearby(lat,lon);report["searches"]+=1;accept_rows(rows,"KartaView")
                             except ImageryError:break
-                        extras=choose_photo_order([m for k,m in matched.items() if k not in attempted and route_key(extra) in m["matches"]],geoms,8)
+                        extras=choose_photo_order([m for k,m in matched.items() if k not in attempted and route_key(extra) in m["matches"]],geoms,8 if deep else 3)
                         classify(extras,.90,.98)
                         records=records_now()
             except Exception:
@@ -849,8 +870,39 @@ def analyze_automatic(candidates,a=None,b=None,progress=None):
     report["matched"]=len(matched)
     report["classified"]=len(records)
     report["attempted"]=len(attempted)
+    report["seconds"]=round(time.monotonic()-start,1)
+    if not records:
+        if report.get("model_error"):report["failure_stage"]="KI-Modell konnte nicht ausgeführt werden."
+        elif not report["metadata"]:report["failure_stage"]="Bildanbieter lieferte keine Fotos oder war nicht erreichbar."
+        elif not report["eligible"]:report["failure_stage"]="Fotos gefunden, aber zu alt, ohne geeignete Metadaten oder nicht nutzbar."
+        elif not report["matched"]:report["failure_stage"]="Bilder vorhanden, aber nicht eindeutig den berechneten Wegen zuzuordnen."
+        elif not attempted:report["failure_stage"]="Zeitbudget vor erster Bildauswertung erreicht."
+        elif report["photo_errors"]:report["failure_stage"]="Fotos konnten nicht vollständig heruntergeladen oder verarbeitet werden."
+        else:report["failure_stage"]="Modell lieferte keine ausreichend verwertbare Bewertung."
     say(1.0,f"{len(records)} verwertbare KI-Bewertungen")
     return candidates,records,report
+
+
+NAV_TEMPLATE = '<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">\n<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">\n<style>\n*{box-sizing:border-box}html,body{margin:0;padding:0;background:#f8f5ed;color:#142d40;font-family:system-ui,-apple-system,sans-serif}\n#nav{border:1px solid #d5e0dc;border-radius:20px;overflow:hidden;background:#fff;box-shadow:0 6px 20px #142d400a}\n#announcement{background:#17664f;color:#fff;display:flex;align-items:center;gap:14px;padding:18px 17px;min-height:110px}\n#turnIcon{font-weight:800;font-size:48px;line-height:1;width:54px;text-align:center;flex:none}\n#turnDistance{font-size:30px;font-weight:800;line-height:1.13}\n#turnText{font-size:17px;font-weight:650;margin-top:3px;line-height:1.2}\n#navStatus{font-size:12px;line-height:1.28;margin-top:6px;color:#e3f2e9}\n.map-wrap{position:relative}#map{height:365px;background:#dcebf2}\n.map-chip{position:absolute;z-index:500;top:10px;left:10px;pointer-events:none;background:#fff;color:#142d40;font-size:12px;font-weight:700;border-radius:20px;padding:7px 10px;box-shadow:0 2px 6px #0002}\n#controls{display:flex;flex-wrap:wrap;gap:7px;padding:10px;background:#f4f8f5}\nbutton{color:#142d40;background:white;font:600 13px system-ui;border:1px solid #c9d9d3;border-radius:11px;padding:10px;cursor:pointer;min-height:40px}\nbutton:active{background:#e2eee5}button#gps{background:#17664f;color:white;border:0;flex:1;min-width:106px}\n#metrics{display:flex;align-items:center;padding:11px 15px;justify-content:space-between;gap:10px}#remain,#eta{font-size:20px;font-weight:750}.label{font-size:11px;color:#52666e;display:block}\n#progressTrack{height:4px;background:#d9e7df}#progress{height:4px;background:#37866b;width:0%;transition:width .3s}\n#voiceWrap{font-size:12px;color:#334d58;display:flex;gap:5px;align-items:center;padding:0 12px 9px}\n.gps-dot{border:2px solid white;color:white;width:34px;height:34px;display:grid;place-items:center;box-shadow:0 2px 7px #0005;background:#176fd0;border-radius:50%;font-size:23px}\n.gps-dot.no-heading{font-size:0}.gps-dot.no-heading:after{content:"";height:11px;width:11px;background:white;border-radius:50%}\n@media(min-width:570px){#map{height:395px}}\n[hidden]{display:none!important}\n</style></head>\n<body><main id="nav">\n<header id="announcement" aria-live="polite">\n<span id="turnIcon" aria-hidden="true">↗</span><div><div id="turnDistance">Vorschau</div><div id="turnText">Gewählte Route ist bereit</div><div id="navStatus">GPS starten, um den eigenen Standort zu sehen.</div></div>\n</header>\n<div class="map-wrap"><div id="map"></div><span class="map-chip" id="mapType">Karte wird geladen</span></div>\n<div id="controls"><button id="gps">GPS starten</button><button id="follow">● Standort folgen</button><button id="overview">Übersicht</button><button id="perspective">2D</button><button id="preview">Vorschau</button><button id="nextPreview" hidden>Nächster Hinweis</button></div>\n<div id="metrics"><div><span class="label">Verbleibend</span><span id="remain">–</span></div><div><span class="label">Geschätzte Restzeit</span><span id="eta">–</span></div></div>\n<label id="voiceWrap"><input id="voice" type="checkbox"> Optionale Sprachausgabe</label>\n<div id="progressTrack"><div id="progress"></div></div></main>\n<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>\n<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>\n<script>window.BIKE_NAV=__NAV_DATA__;</script>\n<script>/* Client-side fixed-track navigation, no position uploaded to the app. */\n(function(root){\n  const rad=Math.PI/180, cos=Math.cos(53.867*rad);\n  const xy=p=>[p[1]*111320*cos,p[0]*111320];\n  const clamp=(n,a,b)=>Math.max(a,Math.min(b,n));\n  const dist=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);\n  const bearing=(a,b)=>(Math.atan2(b[0]-a[0],b[1]-a[1])/rad+360)%360;\n  const delta=(a,b)=>((b-a+540)%360)-180;\n  function geometry(path){\n    const pts=path.map(xy),cum=[0];\n    for(let i=1;i<pts.length;i++)cum.push(cum[i-1]+dist(pts[i],pts[i-1]));\n    return {path,pts,cum,total:cum[cum.length-1]};\n  }\n  function at(g,m){\n    m=clamp(m,0,g.total);\n    let i=0;while(i<g.cum.length-2&&g.cum[i+1]<m)i++;\n    const f=(m-g.cum[i])/Math.max(.0001,g.cum[i+1]-g.cum[i]),a=g.pts[i],b=g.pts[i+1];\n    return [a[0]+f*(b[0]-a[0]),a[1]+f*(b[1]-a[1])];\n  }\n  function point(g,m){const p=at(g,m);return [p[1]/111320,p[0]/(111320*cos)];}\n  function project(g,p,prev=null){\n    const q=xy(p),best=[];\n    for(let i=0;i<g.pts.length-1;i++){\n      const a=g.pts[i],b=g.pts[i+1],dx=b[0]-a[0],dy=b[1]-a[1],den=dx*dx+dy*dy;\n      if(den<.000001)continue;\n      const t=clamp(((q[0]-a[0])*dx+(q[1]-a[1])*dy)/den,0,1);\n      best.push({distance:Math.hypot(q[0]-a[0]-t*dx,q[1]-a[1]-t*dy),along:g.cum[i]+t*Math.sqrt(den),heading:bearing(a,b)});\n    }\n    best.sort((a,b)=>a.distance-b.distance);if(!best.length)return null;\n    // At crossings prefer the nearby previous track position, not a distant loop.\n    if(Number.isFinite(prev)){\n      const near=best.filter(x=>x.distance<=best[0].distance+6);\n      near.sort((a,b)=>Math.abs(a.along-prev)-Math.abs(b.along-prev));\n      return near[0];\n    }\n    return best[0];\n  }\n  function turns(g,hints){\n    const options=[];\n    function candidate(pos,source,exit=0,rawAngle=null){\n      if(pos<12||g.total-pos<10)return;\n      const a=at(g,pos-16),b=at(g,pos),c=at(g,pos+16);\n      const angle=delta(bearing(a,b),bearing(b,c));\n      if(exit>0&&exit<=12){options.push({pos,angle,source,exit,icon:"⤴",text:"Kreisverkehr · "+exit+". Ausfahrt"});return;}\n      if(Math.abs(angle)<28)return;\n      const sharp=Math.abs(angle)>=135,side=angle>0?"rechts":"links";\n      options.push({pos,angle,source,icon:sharp?"↶":(angle>0?"↱":"↰"),text:sharp?"Starke Richtungsänderung":(Math.abs(angle)<55?"Leicht "+side:side[0].toUpperCase()+side.slice(1)+" abbiegen")});\n    }\n    // BRouter GeoJSON / timode=1 native maneuver codes.\n    // These are tied to the exact returned track, rather than calculating a new route.\n    const native={1:["↑","Geradeaus weiter"],2:["↰","Links abbiegen"],3:["↖","Leicht links"],4:["↰","Scharf links"],5:["↱","Rechts abbiegen"],6:["↗","Leicht rechts"],7:["↱","Scharf rechts"],8:["↖","Links halten"],9:["↗","Rechts halten"],10:["↶","Wenden"],11:["↷","Wenden"],15:["↶","Wenden"],17:["↖","Links abfahren"],18:["↗","Rechts abfahren"]};\n    if(Array.isArray(hints))for(const h of hints){\n      if(!Array.isArray(h)||!Number.isInteger(h[0])||h[0]<0||h[0]>=g.cum.length)continue;\n      const pos=g.cum[h[0]], code=h[1], exit=Math.abs(h[2]);\n      if(pos<3||g.total-pos<3)continue;\n      if((code===13||code===14)&&Number.isInteger(exit)&&exit>0&&exit<=12){\n        options.push({pos,angle:0,source:"BRouter",exit,icon:"⤴",text:"Kreisverkehr · "+exit+". Ausfahrt"});\n      }else if(native[code]){\n        options.push({pos,angle:0,source:"BRouter",icon:native[code][0],text:native[code][1]});\n      }else if(code!==100){\n        candidate(pos,"Streckenverlauf");\n      }\n    }\n    // Older routing responses may contain no turn instructions. Derive approximate\n    // direction changes from the actual polyline, not a separate route.\n    if(!options.length)for(let i=1;i<g.cum.length-1;i++)candidate(g.cum[i],"Streckenverlauf");\n    options.sort((a,b)=>a.pos-b.pos);\n    const out=[];\n    for(const t of options){\n      const last=out[out.length-1];\n      if(last&&t.pos-last.pos<24&&t.source==="Streckenverlauf"&&last.source==="Streckenverlauf"){\n        if(Math.abs(t.angle)>Math.abs(last.angle))out[out.length-1]=t;\n      }else out.push(t);\n    }\n    out.push({pos:g.total,icon:"⚑",text:"Ziel erreicht / Ziel voraus",source:"Ziel"});\n    return out;\n  }\n  function state(g,p,accuracy,previous,steps){\n    const hit=project(g,p,previous);\n    if(!hit||!Number.isFinite(accuracy)||accuracy>45)return {kind:"inaccurate"};\n    if(hit.distance>Math.max(35,accuracy+20))return {kind:"off",distance:hit.distance};\n    const remaining=Math.max(0,g.total-hit.along);\n    // Only mark arrival when user is close to the terminal point, not just a loop.\n    if(remaining<15&&dist(xy(p),g.pts[g.pts.length-1])<Math.max(15,accuracy))\n      return {kind:"arrived",along:hit.along,remaining:0,heading:hit.heading};\n    const next=steps.find(t=>t.pos>=hit.along-5)||steps[steps.length-1];\n    return {kind:"on",along:hit.along,remaining,heading:hit.heading,next,until:Math.max(0,next.pos-hit.along)};\n  }\n  root.NavCore={xy,dist,bearing,delta,geometry,at,point,project,turns,state};\n})(typeof globalThis!=="undefined"?globalThis:this);\n</script>\n<script>(function(){\n  const cfg=window.BIKE_NAV, N=window.NavCore, g=N.geometry(cfg.path), steps=N.turns(g,cfg.hints), $=id=>document.getElementById(id);\n  const path=cfg.path, ll=path.map(p=>[p[1],p[0]]);\n  const line={type:"Feature",geometry:{type:"LineString",coordinates:ll},properties:{}};\n  const fmt=m=>m>=1000?(m/1000).toFixed(1).replace(".",",")+" km":Math.max(0,Math.round(m/10)*10)+" m";\n  let adapter=null,watch=null,follow=true,overview=false,latest=null,previous=null,heading=null,lastPoint=null,spoken=null,lastPreview=0;\n  let bearingKnown=false, perspective=true,started=false;\n  const announce=$("announcement"), icon=$("turnIcon"), distance=$("turnDistance"), text=$("turnText"), subtitle=$("navStatus"), remain=$("remain"), eta=$("eta"), bar=$("progress");\n  function cue(symbol,dist,caption,detail){icon.textContent=symbol;distance.textContent=dist;text.textContent=caption;subtitle.textContent=detail;}\n  function stats(m){remain.textContent=fmt(m);eta.textContent="ca. "+Math.max(0,Math.ceil(cfg.minutes*m/Math.max(1,g.total)))+" min";bar.style.width=(100*(1-m/Math.max(1,g.total)))+"%";}\n  function speak(cue,distm){\n    // Optional short audible hint. No speech by default; no automatic rerouting.\n    if(!$("voice").checked||!window.speechSynthesis||!window.SpeechSynthesisUtterance||cue.source==="Ziel")return;\n    if(distm>100)return;\n    const stage=distm<=25?"jetzt":"bald",key=String(cue.pos)+":"+stage;\n    if(spoken===key)return;spoken=key;\n    const utter=new SpeechSynthesisUtterance((stage==="jetzt"?"Jetzt: ":"In "+Math.max(10,Math.round(distm/10)*10)+" Metern: ")+cue.text);utter.lang="de-DE";\n    try{window.speechSynthesis.cancel();window.speechSynthesis.speak(utter);}catch(_){}\n  }\n  function bounds(){return [[Math.min(...ll.map(p=>p[0])),Math.min(...ll.map(p=>p[1]))],[Math.max(...ll.map(p=>p[0])),Math.max(...ll.map(p=>p[1]))]];}\n  function locationEl(){const el=document.createElement("div");el.className="gps-dot";el.textContent="▲";return el;}\n  function makeMapLibre(){\n    if(!window.maplibregl)throw Error("MapLibre nicht geladen");\n    const earth={version:8,sources:{osm:{type:"raster",tiles:["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],tileSize:256,maxzoom:19,attribution:\'© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap-Mitwirkende</a>\'}},layers:[{id:"streets",type:"raster",source:"osm"}]};\n    const map=new maplibregl.Map({container:"map",style:earth,center:ll[0],zoom:15,attributionControl:true,maxZoom:19});\n    let marker=null,loaded=false;\n    map.addControl(new maplibregl.NavigationControl({visualizePitch:true}),"top-right");\n    function fit(){map.fitBounds(bounds(),{padding:42,pitch:0,bearing:0,duration:350,maxZoom:17});}\n    map.on("load",()=>{\n      loaded=true;map.addSource("track",{type:"geojson",data:line});\n      map.addLayer({id:"outline",type:"line",source:"track",layout:{"line-join":"round","line-cap":"round"},paint:{"line-color":"#fff","line-width":12}});\n      map.addLayer({id:"route",type:"line",source:"track",layout:{"line-join":"round","line-cap":"round"},paint:{"line-color":"#16805d","line-width":7}});\n      new maplibregl.Marker({color:"#236b43"}).setLngLat(ll[0]).addTo(map);\n      new maplibregl.Marker({color:"#b9483d"}).setLngLat(ll[ll.length-1]).addTo(map);\n      if(latest&&follow&&!overview)showLive();else if(!started)fit();\n    });\n    map.on("dragstart",e=>{if(e.originalEvent){follow=false;overview=false;setButtons();}});\n    return {name:"3D-Karte",tilt:true,fit,\n      move(p,head,tilt,center,isReal){\n        const p2=[p[1],p[0]];\n        if(isReal){\n          if(!marker)marker=new maplibregl.Marker({element:locationEl(),rotationAlignment:"map"}).setLngLat(p2).addTo(map);\n          marker.setLngLat(p2).setRotation(Number.isFinite(head)?head:0);\n          marker.getElement().classList.toggle("no-heading",!bearingKnown);\n        }\n        if(center&&loaded)map.easeTo({center:p2,zoom:17.2,bearing:tilt&&Number.isFinite(head)?head:0,pitch:tilt?48:0,duration:350});\n      },\n      remove(){if(marker){marker.remove();marker=null;}}\n    };\n  }\n  function makeLeaflet(){\n    if(!window.L)throw Error("Karte konnte nicht geladen werden");\n    const map=L.map("map",{zoomControl:true}).setView(path[0],15);\n    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:\'© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap-Mitwirkende</a>\'}).addTo(map);\n    L.polyline(path,{color:"#fff",weight:11}).addTo(map);L.polyline(path,{color:"#16805d",weight:7}).addTo(map);\n    L.circleMarker(path[0],{radius:6,color:"#fff",fillColor:"#236b43",fillOpacity:1}).addTo(map);L.circleMarker(path[path.length-1],{radius:7,color:"#fff",fillColor:"#b9483d",fillOpacity:1}).addTo(map);\n    let mark=null;function fit(){map.fitBounds(L.latLngBounds(path),{padding:[26,26],maxZoom:17});}fit();\n    map.on("dragstart",()=>{follow=false;overview=false;setButtons();});\n    return {name:"2D-Karte",tilt:false,fit,move(p,head,tilt,center,isReal){\n      if(isReal){\n        const a=Number.isFinite(head)&&bearingKnown?Math.round(head):0;\n        const html=\'<div class="gps-dot \'+(bearingKnown?\'\':\'no-heading\')+\'" style="transform:rotate(\'+a+\'deg)">▲</div>\';\n        const ico=L.divIcon({className:"gps-wrap",html,iconSize:[34,34],iconAnchor:[17,17]});\n        if(!mark)mark=L.marker(p,{icon:ico}).addTo(map);else mark.setLatLng(p).setIcon(ico);\n      }\n      if(center)map.setView(p,17,{animate:false});\n    },remove(){if(mark){map.removeLayer(mark);mark=null;}}};\n  }\n  try{adapter=makeMapLibre();}catch(e){try{$("map").replaceChildren();adapter=makeLeaflet();perspective=false;}catch(e2){$("map").textContent="Karte nicht verfügbar. Verwende den GPX-Track.";}}\n  $("perspective").hidden=!adapter||!adapter.tilt;\n  $("mapType").textContent=adapter?adapter.name:"Karte nicht verfügbar";\n  function setButtons(){$("follow").textContent=follow&&!overview?"● Standort folgen":"◎ Zentrieren";$("perspective").textContent=perspective?"2D":"3D";}\n  function showLive(){\n    if(!adapter||!latest)return;\n    adapter.move(latest.p,heading,perspective&&adapter.tilt,follow&&!overview&&latest.accuracy<=60,true);\n  }\n  function update(pos){\n    if(watch===null)return;\n    const c=pos.coords,p=[c.latitude,c.longitude],accur=Number(c.accuracy);\n    if(!p.every(Number.isFinite)||!Number.isFinite(accur))return;\n    started=true;$("nextPreview").hidden=true;latest={p,accuracy:accur};\n    const st=N.state(g,p,accur,previous,steps);\n    if(Number.isFinite(c.heading)&&c.speed>=.7){heading=c.heading;bearingKnown=true;}\n    else if(accur<=30&&lastPoint&&N.dist(N.xy(lastPoint),N.xy(p))>=Math.max(8,accur*.65)){heading=N.bearing(N.xy(lastPoint),N.xy(p));bearingKnown=true;}\n    if(accur<=30&&(!lastPoint||N.dist(N.xy(lastPoint),N.xy(p))>=Math.max(8,accur*.65)))lastPoint=p;\n    if(!bearingKnown&&(st.kind==="on"||st.kind==="arrived"))heading=st.heading;\n    showLive();\n    let detail="GPS ±"+Math.round(accur)+" m · "+(bearingKnown?"Fahrtrichtung":"Richtung aus Streckenverlauf")+(follow&&!overview?" · folgt":" · Karte frei");\n    if(st.kind==="inaccurate"){cue("◎","GPS ungenau","Warte auf genaueren Standort",detail);return;}\n    if(st.kind==="off"){cue("!","Ca. "+fmt(st.distance),"Vom gewählten Track entfernt",detail+" · Keine Neuberechnung");return;}\n    previous=st.along;stats(st.remaining);\n    if(st.kind==="arrived"){cue("⚑","Ziel","Du bist am Ziel",detail);return;}\n    const next=st.next, label=next.source==="Ziel"?"Ziel voraus":next.text;\n    cue(next.icon,st.until<=15?"Jetzt":fmt(st.until),label,detail+(next.source==="Streckenverlauf"?" · geschätzt":""));\n    speak(next,st.until);\n  }\n  function fail(err){\n    if(watch!==null&&navigator.geolocation)navigator.geolocation.clearWatch(watch);\n    watch=null;$("gps").textContent="GPS starten";started=false;\n    const detail=err&&err.code===1?"Standortzugriff verweigert oder vom Browser blockiert. Standortfreigabe in Safari prüfen.":err&&err.code===3?"Kein GPS-Signal innerhalb der Wartezeit.":"Standort ist gerade nicht verfügbar.";\n    cue("◎","GPS aus",detail,"Die Strecke bleibt sichtbar; GPX-Export ist möglich.");\n  }\n  function stop(){\n    if(watch!==null&&navigator.geolocation)navigator.geolocation.clearWatch(watch);\n    watch=null;$("nextPreview").hidden=true;latest=null;previous=null;heading=null;lastPoint=null;bearingKnown=false;started=false;spoken=null;\n    if(window.speechSynthesis)window.speechSynthesis.cancel();\n    if(adapter){adapter.remove();adapter.fit();}\n    $("gps").textContent="GPS starten";cue("↗","Vorschau","Gewählte Route ansehen","Navigation ist noch nicht gestartet.");stats(g.total);\n  }\n  $("gps").onclick=()=>{\n    if(watch!==null){stop();return;}\n    if(!navigator.geolocation){fail({});return;}\n    follow=true;overview=false;$("nextPreview").hidden=true;setButtons();\n    cue("◎","GPS startet","Standortfreigabe bestätigen","Bitte im Stillstand bedienen.");\n    $("gps").textContent="GPS stoppen";\n    try{watch=navigator.geolocation.watchPosition(update,fail,{enableHighAccuracy:true,maximumAge:2000,timeout:18000});}catch(e){fail(e);}\n  };\n  $("follow").onclick=()=>{follow=true;overview=false;setButtons();if(latest)showLive();else cue("◎","GPS aus","GPS starten, um dir zu folgen","Streckenübersicht bleibt sichtbar.");};\n  $("overview").onclick=()=>{follow=false;overview=true;setButtons();if(adapter)adapter.fit();};\n  $("perspective").onclick=()=>{perspective=!perspective;setButtons();if(latest)showLive();else if(adapter)preview(lastPreview);};\n  function preview(m){\n    lastPreview=m;$("nextPreview").hidden=false;const p=N.point(g,m),next=steps.find(x=>x.pos>=m)||steps[steps.length-1],head=N.bearing(N.at(g,Math.max(0,m-3)),N.at(g,Math.min(g.total,m+20)));\n    if(adapter)adapter.move(p,head,perspective&&adapter.tilt,true,false);\n    cue(next.icon,fmt(Math.max(0,next.pos-m)),next.source==="Ziel"?(g.total-m<10?"Ziel":"Ziel voraus"):next.text,"Streckenvorschau · kein Live-Standort");stats(g.total-m);$("nextPreview").hidden=g.total-m<10;\n  }\n  $("preview").onclick=()=>{if(watch!==null){stop();}if(adapter)preview(0);};\n  $("nextPreview").onclick=()=>{if(watch!==null)return;const next=steps.find(x=>x.pos>lastPreview+25);preview(next?Math.max(0,next.pos-12):g.total);};\n  window.addEventListener("pagehide",()=>{if(watch!==null&&navigator.geolocation)navigator.geolocation.clearWatch(watch);if(window.speechSynthesis)window.speechSynthesis.cancel();});\n  if(!window.speechSynthesis)$("voiceWrap").hidden=true;\n  stats(g.total);setButtons();\n})();\n</script>\n</body></html>\n'
+def navigation_html(r):
+    # Only numeric coordinate values and numeric BRouter instruction data are
+    # embedded in trusted HTML. Do not include an address or arbitrary text.
+    hints=[]
+    for h in r.get("voicehints",[]) or []:
+        if isinstance(h,(list,tuple)) and len(h)>=3:
+            try:hints.append([int(h[0]),int(h[1]),int(h[2])])
+            except (TypeError,ValueError,OverflowError):continue
+    data=json.dumps(dict(path=r["coords"],minutes=r["minutes"],hints=hints),
+                    allow_nan=False,separators=(",",":")).replace("<","\\u003c")
+    return NAV_TEMPLATE.replace("__NAV_DATA__",data)
+
+def render_live_navigation(r):
+    html=navigation_html(r)
+    if hasattr(st,"iframe"):
+        st.iframe(html,width="stretch",height=720,alt="Live-Navigation der ausgewählten Fahrradroute")
+    else:
+        import streamlit.components.v1 as components
+        components.html(html,height=720,scrolling=True)
 
 def go(page):
     st.session_state.page=page
@@ -914,95 +966,6 @@ def make_record(digest,point,pred):
         {"id":digest,"lat":lat,"lon":lon,"score":pred["score"],"label":pred["label"],
          "date":datetime.now(timezone.utc).isoformat(timespec="seconds")} ]})[0]
 
-def attach_gps(m, coords):
-    """Client-side only GPS. No route rewriting and no location sent to Streamlit."""
-    from branca.element import MacroElement, Template
-    class RouteGPS(MacroElement):
-        def __init__(self, path):
-            super().__init__()
-            self._name = "RouteGPS"
-            self.path_json = json.dumps(path,allow_nan=False)
-            self._template = Template(r"""
-{% macro script(this, kwargs) %}
-(function(){
-  const map={{ this._parent.get_name() }};
-  const path={{ this.path_json | safe }};
-  const xy=p=>[p[1]*111320*Math.cos(53.867*Math.PI/180),p[0]*111320];
-  const vertices=path.map(xy);
-  const cumulative=[0];
-  for(let i=1;i<vertices.length;i++){
-    cumulative.push(cumulative[i-1]+Math.hypot(vertices[i][0]-vertices[i-1][0],vertices[i][1]-vertices[i-1][1]));
-  }
-  const total=cumulative[cumulative.length-1];
-  let watch=null, marker=null, circle=null, panel, button, status, first=true;
-  const control=L.control({position:"topright"});
-  control.onAdd=function(){
-    panel=L.DomUtil.create("div","leaflet-bar");
-    panel.style.cssText="max-width:205px;background:#fff;color:#142d40;border-radius:12px;padding:8px;font:13px system-ui;box-shadow:0 2px 8px #0002";
-    button=L.DomUtil.create("button","",panel);
-    button.type="button";button.textContent="Standort anzeigen";
-    button.style.cssText="background:#37866b;color:white;border:0;border-radius:8px;padding:10px;font-weight:bold;width:100%;cursor:pointer";
-    status=L.DomUtil.create("div","",panel);
-    status.style.cssText="padding:6px 2px 0;line-height:1.35";
-    status.textContent="GPS ist aus. Die gewählte Route bleibt fest.";
-    L.DomEvent.disableClickPropagation(panel);
-    L.DomEvent.disableScrollPropagation(panel);
-    L.DomEvent.on(button,"click",function(e){L.DomEvent.stop(e);if(watch===null)start();else stop();});
-    return panel;
-  };
-  control.addTo(map);
-  function stop(){
-    if(watch!==null && navigator.geolocation) navigator.geolocation.clearWatch(watch);
-    watch=null; first=true;
-    if(marker){map.removeLayer(marker);marker=null;}
-    if(circle){map.removeLayer(circle);circle=null;}
-    button.textContent="Standort anzeigen";
-    status.textContent="GPS ist aus. Die gewählte Route bleibt fest.";
-  }
-  function start(){
-    if(!navigator.geolocation){
-      status.textContent="GPS ist im Browser nicht verfügbar. Verwende die Karte oder GPX.";
-      return;
-    }
-    button.textContent="GPS stoppen";
-    status.textContent="Warte auf Standortfreigabe …";
-    try{
-      watch=navigator.geolocation.watchPosition(update,function(){
-        stop();
-        status.textContent="GPS nicht verfügbar. Prüfe Browserfreigabe; die Strecke bleibt sichtbar.";
-      },{enableHighAccuracy:true,maximumAge:5000,timeout:15000});
-    }catch(e){stop();status.textContent="GPS wurde blockiert. Karte/GPX bleiben verfügbar.";}
-  }
-  function update(pos){
-    const c=pos.coords, p=[c.latitude,c.longitude], q=xy(p);
-    if(!Number.isFinite(c.accuracy))return;
-    if(!circle) circle=L.circle(p,{radius:c.accuracy,color:"#367acb",weight:1,fillOpacity:.12}).addTo(map);
-    else circle.setLatLng(p).setRadius(c.accuracy);
-    if(!marker)marker=L.circleMarker(p,{radius:8,color:"#fff",weight:3,fillColor:"#367acb",fillOpacity:1}).addTo(map);
-    else marker.setLatLng(p);
-    let best=Infinity, along=0;
-    for(let i=0;i<vertices.length-1;i++){
-      const a=vertices[i],b=vertices[i+1],dx=b[0]-a[0],dy=b[1]-a[1],den=dx*dx+dy*dy;
-      const t=den?Math.max(0,Math.min(1,((q[0]-a[0])*dx+(q[1]-a[1])*dy)/den)):0;
-      const d=Math.hypot(q[0]-a[0]-t*dx,q[1]-a[1]-t*dy);
-      if(d<best){best=d;along=cumulative[i]+t*Math.sqrt(den);}
-    }
-    if(c.accuracy>45){status.textContent="GPS ungenau (±"+Math.round(c.accuracy)+" m). Kein sicherer Streckenabgleich.";return;}
-    if(best>Math.max(35,c.accuracy+20)){
-      status.textContent="Ca. "+Math.round(best)+" m vom Track entfernt. Keine neue Route berechnet.";
-    }else{
-      const remain=Math.max(0,total-along);
-      status.textContent="Nahe am Track · ca. "+(remain/1000).toFixed(2)+" km verbleibend (geschätzt).";
-    }
-    if(first && best<250){map.panTo(p);first=false;}
-  }
-  window.addEventListener("pagehide",function(){if(watch!==null&&navigator.geolocation)navigator.geolocation.clearWatch(watch);});
-})();
-{% endmacro %}
-""")
-    RouteGPS(coords).add_to(m)
-
-
 def make_map(routes,selected=0,nav=False,show_records=False):
     m=folium.Map(location=CENTER,zoom_start=13,control_scale=True)
     if routes:
@@ -1022,9 +985,6 @@ def make_map(routes,selected=0,nav=False,show_records=False):
             color=GREEN if row["score"]>=.7 else ("#d29336" if row["score"]>=.4 else "#b74b4b")
             folium.CircleMarker([row["lat"],row["lon"]],radius=5,color=color,fill=True,
                                 fill_color=color,fill_opacity=.85,tooltip="Bewerteter Fotopunkt").add_to(m)
-    if nav:
-        # Browser-GPS mit lokalem Abgleich an der fixierten Route.
-        attach_gps(m,routes[selected]["coords"])
     return m
 
 def route_stats(r):
@@ -1072,6 +1032,17 @@ st.markdown("""<style>
 :root{color-scheme:light}.stApp{background:#f8f5ed;color:#142d40}
 .block-container{max-width:760px;padding-top:5rem;padding-bottom:5rem}
 h1,h2,h3,p,label{color:#142d40!important}
+[data-testid="stAlert"] [data-testid="stAlertContainer"],[data-testid="stAlert"] div[role="alert"]{background:#eef3ec!important;color:#163b2b!important;border:1px solid #cbd9ce;border-radius:12px}
+[data-testid="stAlert"] p,[data-testid="stAlert"] span,[data-testid="stAlert"] svg{color:#163b2b!important}
+[data-testid="stExpander"] details,[data-testid="stExpander"] summary{background:#fff!important;color:#142d40!important;border-color:#cbd9ce!important}
+[data-testid="stExpander"] summary svg{color:#142d40!important}
+[data-testid="stMetricLabel"],[data-testid="stMetricValue"]{color:#142d40!important}
+[data-testid="stRadio"] label,[data-testid="stCheckbox"] label{color:#142d40!important}
+[data-testid="stCaptionContainer"] p{color:#45606b!important}
+.notice-card{background:#eef3ec;border:1px solid #c6d9cd;border-radius:14px;padding:12px 15px;margin-bottom:8px;color:#163b2b}
+.notice-card.warn{background:#fff1d8;border-color:#e6c88e;color:#614819}
+.notice-card p{color:inherit!important;margin:5px 0 0}
+
 [data-testid="stHeader"]{background:#f8f5ed}
 .stButton button,.stLinkButton a,.stDownloadButton button{border-radius:16px;min-height:48px;width:100%;font-weight:650;border:1px solid #cbdad5;background:#fff;color:#142d40}
 .stButton button[kind="primary"]{background:#37866b;color:white;border:0}
@@ -1109,6 +1080,8 @@ if page=="Start":
         st.button("⇅ Start und Ziel tauschen",on_click=swap_inputs)
         st.text_input("📍 Ziel",key="destination_input")
         st.radio("Route bevorzugen",["Fahrradfreundlich","Schnell"],horizontal=True,key="preference_input")
+        mode=st.radio("KI-Suche",["Schnell","Gründlich"],horizontal=True,
+                      help="Schnell: kleinere Bildstichprobe. Gründlich: mehr Bildabfragen und länger auf KI-Ergebnisse warten.")
         if st.button("➤ Route finden",type="primary"):
             remember_input()
             try:
@@ -1117,10 +1090,12 @@ if page=="Start":
                     candidates,errors=fetch_candidates(a,b)
                 bar=st.progress(0.0,text="Automatische KI-Auswertung startet …")
                 try:
-                    candidates,auto_records,report=analyze_automatic(candidates,a,b,progress=lambda p,t:bar.progress(float(p),text=t))
-                except Exception:
+                    candidates,auto_records,report=analyze_automatic(candidates,a,b,progress=lambda p,t:bar.progress(float(p),text=t),deep=(mode=="Gründlich"))
+                except Exception as exc:
+                    logging.exception("Automatische KI-Auswertung fehlgeschlagen")
                     # Robust fallback: no fake AI data; the real routes remain selectable.
-                    auto_records=[];report={"classified":0,"errors":["Automatische Bildauswertung konnte nicht abgeschlossen werden."],"metadata":0,"matched":0}
+                    auto_records=[];report={"classified":0,"errors":["Automatische Bildauswertung: "+type(exc).__name__],"metadata":0,"matched":0,"failure_stage":"Interner Fehler; Details in den Streamlit-Logs."}
+                st.session_state.route_endpoints=(a,b)
                 st.session_state.candidates=candidates
                 st.session_state.auto_records=auto_records
                 st.session_state.auto_report=report
@@ -1141,25 +1116,47 @@ elif page=="Karte":
         st.info("Wähle zuerst Start und Ziel.")
         st.button("Zur Routenplanung",on_click=go,args=("Start",))
     else:
+        import html as html_escape
         meta=st.session_state.ranking
-        for err in st.session_state.route_errors: st.warning(err)
-        if not meta.get("has_ai"):
-            st.info("Automatisch gesucht, aber keine verwertbaren KI-Fotos für diese Strecken. Die Empfehlung nutzt nur Kartendaten und Fahrzeit.")
-        elif meta.get("changed"):
-            st.success("Die KI-Fotobewertungen haben die Empfehlung gegenüber der reinen Kartenbewertung geändert.")
-        else:
-            st.info("Die KI-Fotopunkte wurden mitbewertet. Die Empfehlung bleibt dieselbe wie ohne diese KI-Daten.")
         report=st.session_state.auto_report
+        if not meta.get("has_ai"):
+            st.markdown('<div class="notice-card warn"><strong>Keine KI-Bewertung für diese Strecke</strong><p>Die Routen wurden nur anhand von Kartendaten und Fahrzeit verglichen.</p></div>',unsafe_allow_html=True)
+        elif meta.get("changed"):
+            st.markdown('<div class="notice-card"><strong>KI hat die Empfehlung verändert</strong><p>Die Fotobewertungen wurden für die Routenwahl berücksichtigt.</p></div>',unsafe_allow_html=True)
+        else:
+            st.markdown('<div class="notice-card"><strong>KI-Bewertungen berücksichtigt</strong><p>Die Empfehlung bleibt dieselbe wie bei der Kartenbewertung.</p></div>',unsafe_allow_html=True)
         if report.get("ki_detour"):
             st.success("Die KI hat eine zusätzliche Ausweichroute um schlecht bewertete Belagsstellen berechnen lassen.")
-        st.caption(f"Automatische Bildanalyse: {int(report.get('classified',0))} verwertbare KI-Bewertungen.")
-        with st.expander("Details zur automatischen Bildanalyse",expanded=False):
-            c1,c2=st.columns(2)
-            c1.metric("Passende Bildkandidaten",int(report.get("matched",0)))
-            c2.metric("Verwertbare KI-Bewertungen",int(report.get("classified",0)))
-            st.caption(f"{MODEL_NAME} · Öffentliche Straßenbilder · nur passende, datierte Stichproben")
-            if report.get("old_or_unsuitable"): st.caption("Alte, ungeeignete oder unvollständig georeferenzierte Bilder wurden ausgeschlossen.")
-            for msg in dict.fromkeys(report.get("errors",[])): st.warning(msg)
+        # Core diagnostics always visible, not hidden behind a tappable expander.
+        with st.container(border=True):
+            st.markdown("**Automatische Bildanalyse**")
+            c1,c2,c3=st.columns(3)
+            c1.metric("Gefunden",int(report.get("metadata",0)))
+            c2.metric("Passend",int(report.get("matched",0)))
+            c3.metric("KI-bewertet",int(report.get("classified",0)))
+            st.caption(f'{MODEL_NAME} · {report.get("mode","automatisch")} · KI-Suche: {report.get("seconds","–")} s')
+            if report.get("failure_stage"):
+                st.write("**Grund:** "+str(report["failure_stage"]))
+            if report.get("metadata",0):
+                st.caption(f'{report.get("eligible",0)} unterschiedliche geeignete Bildkandidaten · {report.get("old_or_unsuitable",0)} ungeeignete/alte Treffer (einschließlich Mehrfachtreffer) · {report.get("attempted",0)} KI-Auswertungsversuche.')
+            for err in list(dict.fromkeys(st.session_state.route_errors+report.get("errors",[]))):
+                st.markdown('<div class="notice-card warn">'+html_escape.escape(str(err))+'</div>',unsafe_allow_html=True)
+            if st.session_state.get("route_endpoints") and st.button("Gründlichere KI-Suche",key="deep_search"):
+                a,b=st.session_state.route_endpoints
+                bar=st.progress(0.0,text="Gründliche Bildsuche …")
+                try:
+                    candidates,auto_records,newreport=analyze_automatic(st.session_state.candidates,a,b,progress=lambda p,t:bar.progress(float(p),text=t),deep=True)
+                    if auto_records or not st.session_state.auto_records:
+                        st.session_state.candidates=candidates
+                        st.session_state.auto_records=auto_records
+                        st.session_state.auto_report=newreport
+                        refresh_ranking()
+                    else:st.session_state.auto_report["errors"].append("Gründliche Suche ergab keine zusätzlichen Bewertungen; vorhandene bleiben erhalten.")
+                    st.rerun()
+                except Exception as exc:
+                    logging.exception("Gründliche Bildsuche fehlgeschlagen")
+                    st.error("Gründliche Suche nicht abgeschlossen: "+type(exc).__name__)
+        with st.expander("Bildquellen und Aufnahmedaten",expanded=False):
             if st.session_state.auto_records:
                 st.write("Bildquellen und Aufnahmedaten")
                 sources=sorted(set(r["source"] for r in st.session_state.auto_records))
@@ -1200,9 +1197,9 @@ elif page=="Navigation":
     else:
         st.success(f'Fest ausgewählte Strecke: {r["label"]}')
         st.caption("Die Route ist fixiert. Kein Google Maps und keine automatische Neuberechnung.")
-        st_folium(make_map([r],nav=True),height=540,use_container_width=True,returned_objects=[],key="locked_route")
+        render_live_navigation(r)
         st.write(f'Geplante Strecke: **{r["km"]:.1f} km** · ca. **{r["minutes"]:.0f} min**')
-        st.caption("Tippe in der Karte auf Standort anzeigen. Bei GPS-Freigabe erscheinen der Standort, ungefährer Restweg und ein Hinweis bei einer Abweichung vom Track. Wenn der Browser GPS blockiert, bleibt die Strecke sichtbar. Keine Sprach-, Abbiege- oder Hintergrundnavigation. Nur im Stillstand bedienen.")
+        st.caption("GPS starten und die Standortfreigabe bestätigen. Die Karte folgt deinem Standort, dreht sich bei bekannter Fahrtrichtung und zeigt geschätzte Abbiegehinweise. Die 3D-Ansicht ist eine geneigte Karte, keine Live-Straßenkamera. Bei fehlendem GPS kannst du die Vorschau oder GPX verwenden. Abbiegehinweise sind nicht vollständig; Verkehrszeichen beachten, nur im Stillstand bedienen. Kein Hintergrundbetrieb.")
         st.download_button("Exakten Streckentrack (GPX) speichern",gpx_bytes(r),"bike-route-luebeck.gpx","application/gpx+xml")
         st.button("Navigation beenden",on_click=reset_nav,type="primary")
 
