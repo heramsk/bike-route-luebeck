@@ -50,7 +50,6 @@ import math
 import json
 import hashlib
 import logging
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
 
@@ -162,52 +161,202 @@ def route_section_kinds(messages,meters):
     if not total or not .8<=total/meters<=1.2:return []
     return [(v/total,k) for v,k in items]
 
-def _request_route(profile,a,b,idx=0,nogos=()):
+class RoutingFailure(ValueError):
+    def __init__(self,provider,reason,temporary=False,plain_retry=False):
+        self.provider=provider
+        self.reason=reason
+        self.temporary=temporary
+        self.plain_retry=plain_retry
+        super().__init__(f"{provider}: {reason}")
+
+def _routing_json(url,params,provider,timeout=(4,18)):
+    # Report the actual HTTP/error category without logging addresses/coordinates.
+    try:
+        r=requests.get(url,params=params,timeout=timeout,headers={
+            "User-Agent":"BikeRouteLuebeckEducationalPrototype/4.2",
+            "Accept":"application/json"})
+    except requests.Timeout as exc:
+        raise RoutingFailure(provider,"Zeitüberschreitung",temporary=True) from exc
+    except requests.RequestException as exc:
+        raise RoutingFailure(provider,"Netzwerkverbindung fehlgeschlagen",temporary=True) from exc
+    status=int(r.status_code)
+    if status!=200:
+        raise RoutingFailure(provider,f"HTTP {status}",temporary=status in (401,403,408,429) or status>=500,
+                             plain_retry=status in (400,422))
+    try:
+        data=r.json()
+    except ValueError as exc:
+        raise RoutingFailure(provider,"keine JSON-Antwort",temporary=True) from exc
+    if not isinstance(data,dict):
+        raise RoutingFailure(provider,"unbekanntes Antwortformat",temporary=True)
+    return data
+
+def _validated_track(raw_coords,a,b,provider):
+    try:
+        coords=[[float(c[1]),float(c[0])] for c in raw_coords]
+        if len(coords)<2 or not all(math.isfinite(lat) and math.isfinite(lon) and -90<=lat<=90 and -180<=lon<=180 for lat,lon in coords):
+            raise ValueError()
+    except (ValueError,TypeError,IndexError):
+        raise RoutingFailure(provider,"ungültige Streckengeometrie")
+    # Refuse wrong-city routes or implausibly distant snapping to the street graph.
+    if distance(coords[0],(a[1],a[0]))>250 or distance(coords[-1],(b[1],b[0]))>250:
+        raise RoutingFailure(provider,"Start oder Ziel liegt zu weit vom gefundenen Radwegenetz entfernt")
+    return coords
+
+def _request_route(profile,a,b,idx=0,nogos=(),with_hints=True):
     params={"profile":profile,"lonlats":"|".join(",".join(map(str,p)) for p in (a,b)),
-                  "alternativeidx":idx,"format":"geojson","timode":1}
+                  "alternativeidx":idx,"format":"geojson"}
+    if with_hints:params["timode"]=1
     if nogos:
         params["nogos"]="|".join(f"{lon:.6f},{lat:.6f},{radius}" for lat,lon,radius in nogos)
-    data=get_json("https://brouter.de/brouter",params,"BRouter "+profile,timeout=(4,12))
-    f=next((x for x in data.get("features",[]) if x.get("geometry",{}).get("type")=="LineString"),None)
-    if f is None: raise ValueError("Keine Fahrradroute gefunden.")
-    p=f["properties"]
-    coords=[[float(c[1]),float(c[0])] for c in f["geometry"]["coordinates"]]
-    if len(coords)<2 or not all(math.isfinite(v) for c in coords for v in c):
-        raise ValueError("Ungültige Routengeometrie.")
-    meters=float(p["track-length"]); seconds=float(p["total-time"])
-    if not (math.isfinite(meters) and math.isfinite(seconds) and meters>0 and seconds>0):
-        raise ValueError("Keine gültige Entfernung/Fahrzeit.")
+    data=_routing_json("https://brouter.de/brouter",params,"BRouter",timeout=(4,18))
+    try:
+        f=next((x for x in data.get("features",[]) if x.get("geometry",{}).get("type")=="LineString"),None)
+        if f is None:raise RoutingFailure("BRouter","keine Fahrradroute geliefert",plain_retry=with_hints)
+        p=f["properties"]
+        coords=_validated_track(f["geometry"]["coordinates"],a,b,"BRouter")
+        meters=float(p["track-length"]);seconds=float(p["total-time"])
+        if not (math.isfinite(meters) and math.isfinite(seconds) and meters>0 and seconds>0):raise ValueError()
+    except RoutingFailure:raise
+    except (ValueError,KeyError,TypeError,IndexError,AttributeError) as exc:
+        raise RoutingFailure("BRouter","unvollständige Routendaten",plain_retry=with_hints) from exc
     return dict(coords=coords,km=meters/1000,minutes=seconds/60,profile=profile,alternative=idx,
                 osm=osm_summary(p.get("messages"),meters),section_kinds=route_section_kinds(p.get("messages"),meters),
-                generated_by_ai=bool(nogos),voicehints=p.get("voicehints",[]))
+                generated_by_ai=bool(nogos),voicehints=p.get("voicehints",[]) if with_hints else [],
+                provider="BRouter",duration_source="Dienstschätzung")
 
 @st.cache_data(ttl=3600,show_spinner=False)
 def route(profile,a,b,idx=0,nogos=()):
-    return _request_route(profile,a,b,idx,nogos)
+    # Used for additional KI no-go route. Retain the same track when no hints.
+    try:return _request_route(profile,a,b,idx,nogos)
+    except RoutingFailure as exc:
+        if exc.plain_retry:return _request_route(profile,a,b,idx,nogos,False)
+        raise
+
+@st.cache_resource(show_spinner=False)
+def osrm_rate_limit():
+    return Lock(),[0.0]
+
+def osrm_hints(coords,legs):
+    # Map maneuvers to ordered vertices of the exact route geometry.
+    hints=[];cursor=0
+    mapping={"straight":1,"left":2,"slight left":3,"sharp left":4,
+             "right":5,"slight right":6,"sharp right":7,"uturn":15}
+    for leg in legs:
+        for step in leg.get("steps",[]):
+            m=step.get("maneuver",{});typ=m.get("type","")
+            if typ in ("depart","arrive","notification"):continue
+            co=m.get("location")
+            if not isinstance(co,list) or len(co)<2:continue
+            try:p=(float(co[1]),float(co[0]))
+            except (TypeError,ValueError):continue
+            if not all(math.isfinite(v) for v in p):continue
+            best=min(range(cursor,len(coords)),key=lambda i:distance(coords[i],p))
+            if distance(coords[best],p)>12:continue
+            cursor=best
+            mod=m.get("modifier","")
+            code=mapping.get(mod);exit_no=0
+            if typ in ("roundabout","rotary","roundabout turn"):
+                n=m.get("exit")
+                if isinstance(n,int) and 1<=n<=12:code=13;exit_no=n
+            elif typ=="fork":code=8 if "left" in mod else 9 if "right" in mod else 1
+            if code is not None:hints.append([best,code,exit_no])
+    return hints
+
+@st.cache_data(ttl=900,show_spinner=False)
+def osrm_bike_routes(a,b):
+    # FOSSGIS public bike endpoint; one request for alternatives; no bulk traffic.
+    lock,stamp=osrm_rate_limit()
+    with lock:
+        remain=1.1-(time.monotonic()-stamp[0])
+        if remain>0:time.sleep(remain)
+        stamp[0]=time.monotonic()
+    coords_arg=";".join(f"{float(p[0]):.6f},{float(p[1]):.6f}" for p in (a,b))
+    data=_routing_json("https://routing.openstreetmap.de/routed-bike/route/v1/driving/"+coords_arg,
+        {"alternatives":"true","steps":"true","geometries":"geojson","overview":"full","generate_hints":"false","radiuses":"150;150"},"OSRM Fahrrad",timeout=(4,18))
+    if data.get("code")!="Ok":
+        if data.get("code") in ("NoRoute","NoSegment"):
+            raise RoutingFailure("OSRM Fahrrad","kein Radweg zwischen den gefundenen Punkten")
+        raise RoutingFailure("OSRM Fahrrad","keine verwendbare Routenantwort")
+    result=[]
+    for i,item in enumerate(data.get("routes",[])[:4]):
+        try:
+            legs=item["legs"]
+            modes={step.get("mode") for leg in legs for step in leg.get("steps",[])}
+            # Never substitute a car route for a bike route.
+            if not modes or "driving" in modes or not ("cycling" in modes or "pushing bike" in modes):
+                raise RoutingFailure("OSRM Fahrrad","Antwort enthält keine bestätigte Fahrradroute")
+            coords=_validated_track(item["geometry"]["coordinates"],a,b,"OSRM Fahrrad")
+            meters=float(item["distance"]);seconds=float(item["duration"])
+            if not (math.isfinite(meters) and math.isfinite(seconds) and meters>0 and seconds>0):raise ValueError()
+            duration_source="Dienstschätzung"
+            # Some public profiles give implausibly short bike times. Use visible
+            # 15 km/h estimate only in that case, never present it as provider time.
+            if meters/seconds*3.6>30:
+                seconds=meters/15000*3600;duration_source="Näherung bei 15 km/h"
+            result.append(dict(coords=coords,km=meters/1000,minutes=seconds/60,profile="OSRM Fahrrad",
+                alternative=i,osm=osm_summary(None,meters),section_kinds=[],generated_by_ai=False,
+                voicehints=osrm_hints(coords,legs),provider="OSRM Fahrrad",duration_source=duration_source))
+        except (ValueError,KeyError,TypeError,IndexError,AttributeError):continue
+    if not result:raise RoutingFailure("OSRM Fahrrad","keine verwendbare Fahrradroute geliefert")
+    return result
+
+def _validate_endpoints(a,b):
+    for p in (a,b):
+        try:
+            lon,lat=map(float,p)
+            if not (53.65<=lat<=54.08 and 10.4<=lon<=11.05):
+                raise ValueError()
+        except (ValueError,TypeError):
+            raise ValueError("Die Adresssuche hat einen Punkt außerhalb des Lübecker Suchgebiets geliefert. Bitte Stadt oder Postleitzahl ergänzen.")
+    if distance((a[1],a[0]),(b[1],b[0]))<10:
+        raise ValueError("Die Adresssuche hat Start und Ziel am selben Ort gefunden. Bitte die Adressen genauer eingeben.")
 
 @st.cache_data(ttl=900,show_spinner=False)
 def fetch_candidates(a,b):
+    _validate_endpoints(a,b)
     routes=[];errors=[]
-    # Two concurrent requests at most, four requests normally; short read timeouts.
-    # No extra calls for identical tracks unless the primary alternatives are missing.
-    def attempt(task):
-        profile,idx=task
-        try:return task,_request_route(profile,a,b,idx),None
-        except Exception as exc:
-            logging.warning("BRouter %s alternative %s: %s",profile,idx,type(exc).__name__)
-            return task,None,type(exc).__name__
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        for idx in (0,1):
-            if idx==1 and len(routes)>=2 and overlap(routes[0],routes[1])<.75:
+    def add(r):
+        same=next((i for i,old in enumerate(routes) if r["coords"]==old["coords"]),None)
+        if same is None:routes.append(r)
+        elif r["minutes"]<routes[same]["minutes"]:routes[same]=r
+    # Prefer new BRouter directions. A single legacy-format retry addresses
+    # older server versions. Do not retry throttled/unreachable services.
+    plain=False;unreachable=False
+    for profile,idx in (("trekking",0),("fastbike",0),("trekking",1),("fastbike",1)):
+        if idx==1 and len(routes)>=2 and overlap(routes[0],routes[1])<.75:break
+        try:
+            try:r=_request_route(profile,a,b,idx,(),not plain)
+            except RoutingFailure as exc:
+                if not plain and exc.plain_retry:
+                    plain=True
+                    time.sleep(.5)
+                    r=_request_route(profile,a,b,idx,(),False)
+                else:raise
+            add(r)
+        except RoutingFailure as exc:
+            detail=f"BRouter ({profile}): {exc.reason}"
+            if detail not in errors:errors.append(detail)
+            logging.warning("%s",detail)
+            if exc.temporary:
+                unreachable=True
                 break
-            for (profile,alt),r,err in pool.map(attempt,[(p,idx) for p in ("trekking","fastbike")]):
-                if r is None:
-                    if alt==0:errors.append(f"{profile}: eine Routingabfrage war nicht verfügbar.")
-                    continue
-                same=next((i for i,old in enumerate(routes) if r["coords"]==old["coords"]),None)
-                if same is None:routes.append(r)
-                elif r["minutes"]<routes[same]["minutes"]:routes[same]=r
-    if not routes:raise ValueError("Keine Fahrradroute verfügbar. Bitte Start/Ziel prüfen oder später erneut versuchen.")
+        except Exception as exc:
+            logging.warning("BRouter parser: %s",type(exc).__name__)
+            errors.append("BRouter: interner Antwortfehler ("+type(exc).__name__+")")
+            break
+        time.sleep(.5)
+    if not routes:
+        try:
+            for r in osrm_bike_routes(a,b):add(r)
+            errors.append("BRouter nicht nutzbar. Ersatz-Routendienst OSRM Fahrrad wurde verwendet.")
+        except RoutingFailure as exc:
+            errors.append(str(exc))
+        except Exception as exc:
+            errors.append("OSRM Fahrrad: Antwortfehler ("+type(exc).__name__+")")
+            logging.warning("OSRM parser: %s",type(exc).__name__)
+    if not routes:
+        raise ValueError("Keiner der beiden Fahrrad-Routendienste konnte eine Route liefern. "+" | ".join(dict.fromkeys(errors)))
     return routes,errors
 
 def ai_summary(r, records):
@@ -829,7 +978,7 @@ def analyze_automatic(candidates,a=None,b=None,progress=None,deep=False):
     # The AI can also GENERATE a new route: re-query BRouter avoiding up to 3
     # actually photographed rough locations, then independently compare that route.
     # No bad locations are invented; do not force detours or block endpoints.
-    if model_ok and records and a is not None and b is not None and time.monotonic()-start<model_budget-12:
+    if model_ok and records and a is not None and b is not None and any(r.get("provider","BRouter")=="BRouter" for r in candidates) and time.monotonic()-start<model_budget-12:
         bad=[]
         fastest_id=route_key(fastest)
         bad_rows=sorted([row for row in records if row["score"]<=.25],
@@ -991,6 +1140,7 @@ def route_stats(r):
     c1,c2=st.columns(2)
     c1.metric("Fahrzeit",f'{r["minutes"]:.0f} min')
     c2.metric("Entfernung",f'{r["km"]:.1f} km')
+    st.caption("Routendienst: "+r.get("provider","BRouter")+" · Zeit: "+r.get("duration_source","Schätzung"))
     osm=r["osm"]; ai=r["ai"]
     if osm["tags_ok"]:
         st.write(f'🚲 **{osm["bike_pct"]:.0f} %** laut OSM als Radweg/-spur markiert')
@@ -1106,6 +1256,7 @@ if page=="Start":
             except Exception as e:
                 st.error(f"Routenplanung fehlgeschlagen: {e}")
     st.markdown('<div class="feature"><strong>Dein Weg. Deine KI.</strong>Die KI sucht und bewertet verfügbare Straßenbilder automatisch, sobald du eine Route planst.</div>',unsafe_allow_html=True)
+    st.caption("Start und Ziel werden an Adress- und Routendienste gesendet (BRouter, bei Ausfall OSRM/FOSSGIS). GPS für die Navigation bleibt lokal im Browser.")
     st.caption("KartaView: keine Zugangsdaten oder Foto-Uploads erforderlich. Die Suche prüft Stichproben entlang der Route und kann beim ersten Start etwas dauern.")
     st.button("Eigenes Foto scannen (optional)",on_click=go,args=("KI-Scan",))
 
@@ -1119,6 +1270,9 @@ elif page=="Karte":
         import html as html_escape
         meta=st.session_state.ranking
         report=st.session_state.auto_report
+        if any(r.get("provider")=="OSRM Fahrrad" for r in routes):
+            st.markdown("**Ersatz-Routing aktiv:** OSRM / FOSSGIS · © [OpenStreetMap-Mitwirkende](https://www.openstreetmap.org/copyright) · [Kartenfehler melden](https://www.openstreetmap.org/fixthemap)")
+            st.caption("Die KI bewertet die verfügbaren Alternativen wie bisher. Ohne BRouter steht das gezielte Umfahren einzelner KI-Belagspunkte nicht zur Verfügung.")
         if not meta.get("has_ai"):
             st.markdown('<div class="notice-card warn"><strong>Keine KI-Bewertung für diese Strecke</strong><p>Die Routen wurden nur anhand von Kartendaten und Fahrzeit verglichen.</p></div>',unsafe_allow_html=True)
         elif meta.get("changed"):
@@ -1197,6 +1351,7 @@ elif page=="Navigation":
     else:
         st.success(f'Fest ausgewählte Strecke: {r["label"]}')
         st.caption("Die Route ist fixiert. Kein Google Maps und keine automatische Neuberechnung.")
+        if r.get("provider")=="OSRM Fahrrad":st.markdown("Routing: OSRM / FOSSGIS · © [OpenStreetMap-Mitwirkende](https://www.openstreetmap.org/copyright) · [Kartenfehler melden](https://www.openstreetmap.org/fixthemap)")
         render_live_navigation(r)
         st.write(f'Geplante Strecke: **{r["km"]:.1f} km** · ca. **{r["minutes"]:.0f} min**')
         st.caption("GPS starten und die Standortfreigabe bestätigen. Die Karte folgt deinem Standort, dreht sich bei bekannter Fahrtrichtung und zeigt geschätzte Abbiegehinweise. Die 3D-Ansicht ist eine geneigte Karte, keine Live-Straßenkamera. Bei fehlendem GPS kannst du die Vorschau oder GPX verwenden. Abbiegehinweise sind nicht vollständig; Verkehrszeichen beachten, nur im Stillstand bedienen. Kein Hintergrundbetrieb.")
